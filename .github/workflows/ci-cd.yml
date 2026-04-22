@@ -1,0 +1,329 @@
+name: CI/CD Pipeline
+
+on:
+  push:
+    branches: ["**"]
+  pull_request:
+    branches: ["**"]
+
+env:
+  REGISTRY: localhost:5000
+
+jobs:
+  # ─────────────────────────────────────────────
+  # STAGE 1: LINT
+  # ─────────────────────────────────────────────
+  lint:
+    name: Lint
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install flake8
+        run: pip install flake8==7.0.0
+
+      - name: Lint Python (flake8)
+        run: |
+          flake8 api/main.py worker/worker.py --max-line-length=120
+
+      - name: Set up Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: Install frontend deps
+        run: npm ci
+        working-directory: frontend
+
+      - name: Lint JavaScript (eslint)
+        run: npm run lint
+        working-directory: frontend
+
+      - name: Lint Dockerfiles (hadolint)
+        uses: hadolint/hadolint-action@v3.1.0
+        with:
+          dockerfile: api/Dockerfile
+
+      - name: Lint worker Dockerfile
+        uses: hadolint/hadolint-action@v3.1.0
+        with:
+          dockerfile: worker/Dockerfile
+
+      - name: Lint frontend Dockerfile
+        uses: hadolint/hadolint-action@v3.1.0
+        with:
+          dockerfile: frontend/Dockerfile
+
+  # ─────────────────────────────────────────────
+  # STAGE 2: TEST
+  # ─────────────────────────────────────────────
+  test:
+    name: Test
+    runs-on: ubuntu-latest
+    needs: lint
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install API dependencies
+        run: |
+          pip install -r api/requirements.txt
+          pip install -r api/requirements-dev.txt
+
+      - name: Run pytest with coverage
+        run: |
+          pytest api/tests/ -v --cov=api --cov-report=xml:coverage.xml --cov-report=term
+        env:
+          REDIS_HOST: localhost
+          REDIS_PORT: 6379
+          REDIS_PASSWORD: ""
+
+      - name: Upload coverage report
+        uses: actions/upload-artifact@v4
+        with:
+          name: coverage-report
+          path: coverage.xml
+
+  # ─────────────────────────────────────────────
+  # STAGE 3: BUILD
+  # ─────────────────────────────────────────────
+  build:
+    name: Build & Push Images
+    runs-on: ubuntu-latest
+    needs: test
+    services:
+      registry:
+        image: registry:2
+        ports:
+          - 5000:5000
+    outputs:
+      sha: ${{ steps.meta.outputs.sha }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set SHA output
+        id: meta
+        run: echo "sha=${GITHUB_SHA::8}" >> $GITHUB_OUTPUT
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+        with:
+          driver-opts: network=host
+
+      - name: Build & push API image
+        uses: docker/build-push-action@v5
+        with:
+          context: ./api
+          push: true
+          tags: |
+            ${{ env.REGISTRY }}/api:${{ steps.meta.outputs.sha }}
+            ${{ env.REGISTRY }}/api:latest
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Build & push worker image
+        uses: docker/build-push-action@v5
+        with:
+          context: ./worker
+          push: true
+          tags: |
+            ${{ env.REGISTRY }}/worker:${{ steps.meta.outputs.sha }}
+            ${{ env.REGISTRY }}/worker:latest
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Build & push frontend image
+        uses: docker/build-push-action@v5
+        with:
+          context: ./frontend
+          push: true
+          tags: |
+            ${{ env.REGISTRY }}/frontend:${{ steps.meta.outputs.sha }}
+            ${{ env.REGISTRY }}/frontend:latest
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+  # ─────────────────────────────────────────────
+  # STAGE 4: SECURITY SCAN
+  # ─────────────────────────────────────────────
+  security-scan:
+    name: Security Scan (Trivy)
+    runs-on: ubuntu-latest
+    needs: build
+    services:
+      registry:
+        image: registry:2
+        ports:
+          - 5000:5000
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set SHA
+        id: meta
+        run: echo "sha=${GITHUB_SHA::8}" >> $GITHUB_OUTPUT
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+        with:
+          driver-opts: network=host
+
+      # Rebuild images into this job's local registry (registry service is ephemeral per job)
+      - name: Rebuild images for scanning
+        run: |
+          docker buildx build --load -t ${{ env.REGISTRY }}/api:${{ steps.meta.outputs.sha }} ./api
+          docker buildx build --load -t ${{ env.REGISTRY }}/worker:${{ steps.meta.outputs.sha }} ./worker
+          docker buildx build --load -t ${{ env.REGISTRY }}/frontend:${{ steps.meta.outputs.sha }} ./frontend
+
+      - name: Scan API image
+        uses: aquasecurity/trivy-action@master
+        with:
+          image-ref: "${{ env.REGISTRY }}/api:${{ steps.meta.outputs.sha }}"
+          format: sarif
+          output: trivy-api.sarif
+          severity: CRITICAL
+          exit-code: "1"
+
+      - name: Scan worker image
+        uses: aquasecurity/trivy-action@master
+        with:
+          image-ref: "${{ env.REGISTRY }}/worker:${{ steps.meta.outputs.sha }}"
+          format: sarif
+          output: trivy-worker.sarif
+          severity: CRITICAL
+          exit-code: "1"
+
+      - name: Scan frontend image
+        uses: aquasecurity/trivy-action@master
+        with:
+          image-ref: "${{ env.REGISTRY }}/frontend:${{ steps.meta.outputs.sha }}"
+          format: sarif
+          output: trivy-frontend.sarif
+          severity: CRITICAL
+          exit-code: "1"
+
+      - name: Upload Trivy SARIF results
+        uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: trivy-sarif-results
+          path: "*.sarif"
+
+  # ─────────────────────────────────────────────
+  # STAGE 5: INTEGRATION TEST
+  # ─────────────────────────────────────────────
+  integration-test:
+    name: Integration Test
+    runs-on: ubuntu-latest
+    needs: security-scan
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Create .env for compose
+        run: echo "REDIS_PASSWORD=testpassword" > .env
+
+      - name: Build images
+        run: docker compose build
+
+      - name: Start stack
+        run: docker compose up -d
+
+      - name: Wait for frontend to be healthy
+        run: |
+          for i in $(seq 1 30); do
+            STATUS=$(docker inspect --format='{{.State.Health.Status}}' $(docker compose ps -q frontend) 2>/dev/null || echo "starting")
+            echo "Attempt $i: frontend health = $STATUS"
+            if [ "$STATUS" = "healthy" ]; then
+              echo "Stack is healthy"
+              exit 0
+            fi
+            sleep 5
+          done
+          echo "Stack did not become healthy in time"
+          docker compose logs
+          exit 1
+
+      - name: Submit a job and poll for completion
+        run: |
+          set -e
+          # Submit job
+          RESPONSE=$(curl -sf -X POST http://localhost:3000/submit)
+          echo "Submit response: $RESPONSE"
+          JOB_ID=$(echo "$RESPONSE" | python3 -c "import sys,json; print(json.load(sys.stdin)['job_id'])")
+          echo "Job ID: $JOB_ID"
+
+          # Poll until completed or timeout
+          for i in $(seq 1 30); do
+            STATUS_RESP=$(curl -sf http://localhost:3000/status/$JOB_ID)
+            STATUS=$(echo "$STATUS_RESP" | python3 -c "import sys,json; print(json.load(sys.stdin).get('status','unknown'))")
+            echo "Attempt $i: status = $STATUS"
+            if [ "$STATUS" = "completed" ]; then
+              echo "Job completed successfully"
+              exit 0
+            fi
+            sleep 2
+          done
+          echo "Job did not complete in time"
+          docker compose logs
+          exit 1
+
+      - name: Tear down stack
+        if: always()
+        run: docker compose down -v
+
+  # ─────────────────────────────────────────────
+  # STAGE 6: DEPLOY (main branch only)
+  # ─────────────────────────────────────────────
+  deploy:
+    name: Deploy (Rolling Update)
+    runs-on: ubuntu-latest
+    needs: integration-test
+    if: github.ref == 'refs/heads/main' && github.event_name == 'push'
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Create .env
+        run: |
+          echo "REDIS_PASSWORD=${{ secrets.REDIS_PASSWORD }}" > .env
+          echo "FRONTEND_PORT=3000" >> .env
+
+      - name: Build new images
+        run: docker compose build
+
+      - name: Rolling update — bring up new containers
+        run: |
+          set -e
+
+          # Start new containers alongside old ones (scale up)
+          docker compose up -d --no-deps --scale api=2 api || true
+          docker compose up -d --no-deps --scale worker=2 worker || true
+          docker compose up -d --no-deps --scale frontend=2 frontend || true
+
+          # Wait for new API container to pass health check (60s timeout)
+          echo "Waiting for new API container to be healthy..."
+          DEADLINE=$((SECONDS + 60))
+          while [ $SECONDS -lt $DEADLINE ]; do
+            HEALTHY=$(docker compose ps api | grep -c "healthy" || true)
+            if [ "$HEALTHY" -ge 1 ]; then
+              echo "New container is healthy, removing old one"
+              docker compose up -d --no-deps --scale api=1 api
+              docker compose up -d --no-deps --scale worker=1 worker
+              docker compose up -d --no-deps --scale frontend=1 frontend
+              exit 0
+            fi
+            sleep 3
+          done
+
+          echo "Health check failed within 60s — aborting, leaving old container running"
+          docker compose up -d --no-deps --scale api=1 api
+          docker compose up -d --no-deps --scale worker=1 worker
+          docker compose up -d --no-deps --scale frontend=1 frontend
+          exit 1

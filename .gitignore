@@ -1,0 +1,14 @@
+.env
+*.env
+__pycache__/
+*.pyc
+*.pyo
+.pytest_cache/
+.coverage
+coverage.xml
+htmlcov/
+node_modules/
+*.log
+*.sarif
+dist/
+build/
