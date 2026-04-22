@@ -17,7 +17,8 @@ jobs:
     name: Lint
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - name: Checkout code
+        uses: actions/checkout@v4
 
       - name: Set up Python
         uses: actions/setup-python@v5
@@ -27,34 +28,33 @@ jobs:
       - name: Install flake8
         run: pip install flake8==7.0.0
 
-      - name: Lint Python (flake8)
-        run: |
-          flake8 api/main.py worker/worker.py --max-line-length=120
+      - name: Lint Python with flake8
+        run: flake8 api/main.py worker/worker.py --max-line-length=120
 
-      - name: Set up Node
+      - name: Set up Node.js
         uses: actions/setup-node@v4
         with:
           node-version: "20"
 
-      - name: Install frontend deps
+      - name: Install frontend dependencies
         run: npm ci
         working-directory: frontend
 
-      - name: Lint JavaScript (eslint)
+      - name: Lint JavaScript with eslint
         run: npm run lint
         working-directory: frontend
 
-      - name: Lint Dockerfiles (hadolint)
+      - name: Lint api Dockerfile with hadolint
         uses: hadolint/hadolint-action@v3.1.0
         with:
           dockerfile: api/Dockerfile
 
-      - name: Lint worker Dockerfile
+      - name: Lint worker Dockerfile with hadolint
         uses: hadolint/hadolint-action@v3.1.0
         with:
           dockerfile: worker/Dockerfile
 
-      - name: Lint frontend Dockerfile
+      - name: Lint frontend Dockerfile with hadolint
         uses: hadolint/hadolint-action@v3.1.0
         with:
           dockerfile: frontend/Dockerfile
@@ -67,7 +67,8 @@ jobs:
     runs-on: ubuntu-latest
     needs: lint
     steps:
-      - uses: actions/checkout@v4
+      - name: Checkout code
+        uses: actions/checkout@v4
 
       - name: Set up Python
         uses: actions/setup-python@v5
@@ -75,19 +76,16 @@ jobs:
           python-version: "3.12"
 
       - name: Install API dependencies
-        run: |
-          pip install -r api/requirements.txt
-          pip install -r api/requirements-dev.txt
+        run: pip install -r api/requirements.txt
 
       - name: Run pytest with coverage
-        run: |
-          pytest api/tests/ -v --cov=api --cov-report=xml:coverage.xml --cov-report=term
+        run: pytest api/tests/ -v --cov=api --cov-report=xml:coverage.xml --cov-report=term
         env:
           REDIS_HOST: localhost
-          REDIS_PORT: 6379
+          REDIS_PORT: "6379"
           REDIS_PASSWORD: ""
 
-      - name: Upload coverage report
+      - name: Upload coverage report artifact
         uses: actions/upload-artifact@v4
         with:
           name: coverage-report
@@ -97,7 +95,7 @@ jobs:
   # STAGE 3: BUILD
   # ─────────────────────────────────────────────
   build:
-    name: Build & Push Images
+    name: Build and Push Images
     runs-on: ubuntu-latest
     needs: test
     services:
@@ -105,49 +103,44 @@ jobs:
         image: registry:2
         ports:
           - 5000:5000
-    outputs:
-      sha: ${{ steps.meta.outputs.sha }}
     steps:
-      - uses: actions/checkout@v4
-
-      - name: Set SHA output
-        id: meta
-        run: echo "sha=${GITHUB_SHA::8}" >> $GITHUB_OUTPUT
+      - name: Checkout code
+        uses: actions/checkout@v4
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
         with:
           driver-opts: network=host
 
-      - name: Build & push API image
+      - name: Build and push API image
         uses: docker/build-push-action@v5
         with:
           context: ./api
           push: true
           tags: |
-            ${{ env.REGISTRY }}/api:${{ steps.meta.outputs.sha }}
+            ${{ env.REGISTRY }}/api:${{ github.sha }}
             ${{ env.REGISTRY }}/api:latest
           cache-from: type=gha
           cache-to: type=gha,mode=max
 
-      - name: Build & push worker image
+      - name: Build and push worker image
         uses: docker/build-push-action@v5
         with:
           context: ./worker
           push: true
           tags: |
-            ${{ env.REGISTRY }}/worker:${{ steps.meta.outputs.sha }}
+            ${{ env.REGISTRY }}/worker:${{ github.sha }}
             ${{ env.REGISTRY }}/worker:latest
           cache-from: type=gha
           cache-to: type=gha,mode=max
 
-      - name: Build & push frontend image
+      - name: Build and push frontend image
         uses: docker/build-push-action@v5
         with:
           context: ./frontend
           push: true
           tags: |
-            ${{ env.REGISTRY }}/frontend:${{ steps.meta.outputs.sha }}
+            ${{ env.REGISTRY }}/frontend:${{ github.sha }}
             ${{ env.REGISTRY }}/frontend:latest
           cache-from: type=gha
           cache-to: type=gha,mode=max
@@ -156,55 +149,47 @@ jobs:
   # STAGE 4: SECURITY SCAN
   # ─────────────────────────────────────────────
   security-scan:
-    name: Security Scan (Trivy)
+    name: Security Scan
     runs-on: ubuntu-latest
     needs: build
-    services:
-      registry:
-        image: registry:2
-        ports:
-          - 5000:5000
     steps:
-      - uses: actions/checkout@v4
-
-      - name: Set SHA
-        id: meta
-        run: echo "sha=${GITHUB_SHA::8}" >> $GITHUB_OUTPUT
+      - name: Checkout code
+        uses: actions/checkout@v4
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
-        with:
-          driver-opts: network=host
 
-      # Rebuild images into this job's local registry (registry service is ephemeral per job)
-      - name: Rebuild images for scanning
-        run: |
-          docker buildx build --load -t ${{ env.REGISTRY }}/api:${{ steps.meta.outputs.sha }} ./api
-          docker buildx build --load -t ${{ env.REGISTRY }}/worker:${{ steps.meta.outputs.sha }} ./worker
-          docker buildx build --load -t ${{ env.REGISTRY }}/frontend:${{ steps.meta.outputs.sha }} ./frontend
+      - name: Build API image for scanning
+        run: docker build -t api:${{ github.sha }} ./api
 
-      - name: Scan API image
+      - name: Build worker image for scanning
+        run: docker build -t worker:${{ github.sha }} ./worker
+
+      - name: Build frontend image for scanning
+        run: docker build -t frontend:${{ github.sha }} ./frontend
+
+      - name: Scan API image with Trivy
         uses: aquasecurity/trivy-action@master
         with:
-          image-ref: "${{ env.REGISTRY }}/api:${{ steps.meta.outputs.sha }}"
+          image-ref: "api:${{ github.sha }}"
           format: sarif
           output: trivy-api.sarif
           severity: CRITICAL
           exit-code: "1"
 
-      - name: Scan worker image
+      - name: Scan worker image with Trivy
         uses: aquasecurity/trivy-action@master
         with:
-          image-ref: "${{ env.REGISTRY }}/worker:${{ steps.meta.outputs.sha }}"
+          image-ref: "worker:${{ github.sha }}"
           format: sarif
           output: trivy-worker.sarif
           severity: CRITICAL
           exit-code: "1"
 
-      - name: Scan frontend image
+      - name: Scan frontend image with Trivy
         uses: aquasecurity/trivy-action@master
         with:
-          image-ref: "${{ env.REGISTRY }}/frontend:${{ steps.meta.outputs.sha }}"
+          image-ref: "frontend:${{ github.sha }}"
           format: sarif
           output: trivy-frontend.sarif
           severity: CRITICAL
@@ -225,22 +210,24 @@ jobs:
     runs-on: ubuntu-latest
     needs: security-scan
     steps:
-      - uses: actions/checkout@v4
+      - name: Checkout code
+        uses: actions/checkout@v4
 
-      - name: Create .env for compose
+      - name: Create .env file for compose
         run: echo "REDIS_PASSWORD=testpassword" > .env
 
-      - name: Build images
+      - name: Build all images
         run: docker compose build
 
-      - name: Start stack
+      - name: Start full stack
         run: docker compose up -d
 
-      - name: Wait for frontend to be healthy
+      - name: Wait for stack to be healthy
         run: |
           for i in $(seq 1 30); do
-            STATUS=$(docker inspect --format='{{.State.Health.Status}}' $(docker compose ps -q frontend) 2>/dev/null || echo "starting")
-            echo "Attempt $i: frontend health = $STATUS"
+            STATUS=$(docker inspect --format='{{.State.Health.Status}}' \
+              $(docker compose ps -q frontend) 2>/dev/null || echo "starting")
+            echo "Attempt $i: frontend = $STATUS"
             if [ "$STATUS" = "healthy" ]; then
               echo "Stack is healthy"
               exit 0
@@ -251,29 +238,10 @@ jobs:
           docker compose logs
           exit 1
 
-      - name: Submit a job and poll for completion
+      - name: Run integration test script
         run: |
-          set -e
-          # Submit job
-          RESPONSE=$(curl -sf -X POST http://localhost:3000/submit)
-          echo "Submit response: $RESPONSE"
-          JOB_ID=$(echo "$RESPONSE" | python3 -c "import sys,json; print(json.load(sys.stdin)['job_id'])")
-          echo "Job ID: $JOB_ID"
-
-          # Poll until completed or timeout
-          for i in $(seq 1 30); do
-            STATUS_RESP=$(curl -sf http://localhost:3000/status/$JOB_ID)
-            STATUS=$(echo "$STATUS_RESP" | python3 -c "import sys,json; print(json.load(sys.stdin).get('status','unknown'))")
-            echo "Attempt $i: status = $STATUS"
-            if [ "$STATUS" = "completed" ]; then
-              echo "Job completed successfully"
-              exit 0
-            fi
-            sleep 2
-          done
-          echo "Job did not complete in time"
-          docker compose logs
-          exit 1
+          chmod +x integration_test.sh
+          FRONTEND_URL=http://localhost:3000 INTEGRATION_TIMEOUT=60 ./integration_test.sh
 
       - name: Tear down stack
         if: always()
@@ -283,14 +251,15 @@ jobs:
   # STAGE 6: DEPLOY (main branch only)
   # ─────────────────────────────────────────────
   deploy:
-    name: Deploy (Rolling Update)
+    name: Deploy Rolling Update
     runs-on: ubuntu-latest
     needs: integration-test
     if: github.ref == 'refs/heads/main' && github.event_name == 'push'
     steps:
-      - uses: actions/checkout@v4
+      - name: Checkout code
+        uses: actions/checkout@v4
 
-      - name: Create .env
+      - name: Create .env file
         run: |
           echo "REDIS_PASSWORD=${{ secrets.REDIS_PASSWORD }}" > .env
           echo "FRONTEND_PORT=3000" >> .env
@@ -298,31 +267,37 @@ jobs:
       - name: Build new images
         run: docker compose build
 
-      - name: Rolling update — bring up new containers
+      - name: Start initial stack
+        run: docker compose up -d
+
+      - name: Perform rolling update with health check
         run: |
           set -e
 
-          # Start new containers alongside old ones (scale up)
+          echo "Starting rolling update..."
+
+          # Scale up to run new containers alongside old
           docker compose up -d --no-deps --scale api=2 api || true
           docker compose up -d --no-deps --scale worker=2 worker || true
           docker compose up -d --no-deps --scale frontend=2 frontend || true
 
-          # Wait for new API container to pass health check (60s timeout)
-          echo "Waiting for new API container to be healthy..."
+          # Wait up to 60s for at least one healthy container
+          echo "Waiting for new containers to pass health check (60s timeout)..."
           DEADLINE=$((SECONDS + 60))
           while [ $SECONDS -lt $DEADLINE ]; do
             HEALTHY=$(docker compose ps api | grep -c "healthy" || true)
             if [ "$HEALTHY" -ge 1 ]; then
-              echo "New container is healthy, removing old one"
+              echo "New container healthy — scaling down to 1"
               docker compose up -d --no-deps --scale api=1 api
               docker compose up -d --no-deps --scale worker=1 worker
               docker compose up -d --no-deps --scale frontend=1 frontend
+              echo "Rolling update complete"
               exit 0
             fi
             sleep 3
           done
 
-          echo "Health check failed within 60s — aborting, leaving old container running"
+          echo "Health check did not pass within 60s — aborting, keeping old container"
           docker compose up -d --no-deps --scale api=1 api
           docker compose up -d --no-deps --scale worker=1 worker
           docker compose up -d --no-deps --scale frontend=1 frontend

@@ -1,5 +1,5 @@
 # syntax=docker/dockerfile:1
-FROM python:3.12-slim AS builder
+FROM python:3.12-slim AS build
 
 WORKDIR /build
 COPY requirements.txt .
@@ -11,7 +11,7 @@ FROM python:3.12-slim
 RUN addgroup --system appgroup && adduser --system --ingroup appgroup appuser
 
 WORKDIR /app
-COPY --from=builder /install /usr/local
+COPY --from=build /install /usr/local
 COPY main.py .
 
 USER appuser

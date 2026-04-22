@@ -1,5 +1,5 @@
 # syntax=docker/dockerfile:1
-FROM node:20-slim AS builder
+FROM node:20-slim AS build
 
 WORKDIR /build
 COPY package*.json ./
@@ -11,7 +11,7 @@ FROM node:20-slim
 RUN addgroup --system appgroup && adduser --system --ingroup appgroup --no-create-home appuser
 
 WORKDIR /app
-COPY --from=builder /build/node_modules ./node_modules
+COPY --from=build /build/node_modules ./node_modules
 COPY app.js .
 COPY views ./views
 

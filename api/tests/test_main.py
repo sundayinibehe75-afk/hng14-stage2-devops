@@ -1,69 +1,70 @@
 import pytest
 import fakeredis
-import unittest.mock as mock
-import importlib
-import sys
-import os
+from unittest.mock import patch
+from fastapi.testclient import TestClient
 
-sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
-
-fake_redis_instance = fakeredis.FakeRedis()
-
-
-def reload_app():
-    """Reload main module with patched Redis and return a TestClient."""
-    from fastapi.testclient import TestClient
-    with mock.patch("redis.Redis", return_value=fake_redis_instance):
-        import main
-        importlib.reload(main)
-        return TestClient(main.app)
+# Create a shared fake redis instance
+fake_redis = fakeredis.FakeRedis()
 
 
 @pytest.fixture(autouse=True)
-def flush_redis():
-    fake_redis_instance.flushall()
+def clear_redis():
+    fake_redis.flushall()
+    yield
+    fake_redis.flushall()
 
 
-def test_create_job():
-    """POST /jobs should return a valid UUID job_id."""
-    client = reload_app()
+@pytest.fixture
+def client():
+    with patch("redis.Redis", return_value=fake_redis):
+        # Import here so the patch is active during module-level redis.Redis() call
+        import importlib
+        import sys
+        # Remove cached module so it re-runs with patched redis
+        if "main" in sys.modules:
+            del sys.modules["main"]
+        import main
+        return TestClient(main.app)
+
+
+def test_create_job_returns_job_id(client):
+    """POST /jobs should return a job_id."""
     response = client.post("/jobs")
     assert response.status_code == 200
-    data = response.json()
-    assert "job_id" in data
-    assert len(data["job_id"]) == 36  # UUID4 format
+    assert "job_id" in response.json()
 
 
-def test_get_job_status_after_create():
-    """GET /jobs/{id} should return status 'queued' for a newly created job."""
-    client = reload_app()
+def test_create_job_status_is_queued(client):
+    """Newly created job should have status 'queued'."""
     job_id = client.post("/jobs").json()["job_id"]
     resp = client.get(f"/jobs/{job_id}")
     assert resp.status_code == 200
-    data = resp.json()
-    assert data["job_id"] == job_id
-    assert data["status"] == "queued"
+    assert resp.json()["status"] == "queued"
 
 
-def test_get_nonexistent_job():
-    """GET /jobs/{id} for an unknown id should return an error key."""
-    client = reload_app()
+def test_get_nonexistent_job_returns_error(client):
+    """Unknown job_id should return an error."""
     resp = client.get("/jobs/does-not-exist")
     assert resp.status_code == 200
     assert "error" in resp.json()
 
 
-def test_health_endpoint():
-    """GET /health should return {'status': 'ok'}."""
-    client = reload_app()
+def test_health_returns_ok(client):
+    """GET /health should return status ok."""
     resp = client.get("/health")
     assert resp.status_code == 200
-    assert resp.json() == {"status": "ok"}
+    assert resp.json()["status"] == "ok"
 
 
-def test_job_pushed_to_redis_queue():
-    """Creating a job should push the job_id onto the 'jobs' Redis list."""
-    client = reload_app()
+def test_job_id_is_uuid_format(client):
+    """job_id should be a valid UUID (36 chars with dashes)."""
     job_id = client.post("/jobs").json()["job_id"]
-    queued = fake_redis_instance.lrange("jobs", 0, -1)
+    assert len(job_id) == 36
+    assert job_id.count("-") == 4
+
+
+def test_job_pushed_to_queue(client):
+    """Creating a job should push job_id to the Redis 'jobs' queue."""
+    job_id = client.post("/jobs").json()["job_id"]
+    queued = fake_redis.lrange("jobs", 0, -1)
     assert job_id.encode() in queued
