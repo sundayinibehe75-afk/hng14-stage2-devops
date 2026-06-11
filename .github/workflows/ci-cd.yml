@@ -129,6 +129,19 @@ jobs:
           cache-from: type=gha
           cache-to: type=gha,mode=max
 
+      - name: Save Docker images for security scan
+        run: |
+          mkdir -p /tmp/docker-images
+          docker save api:${{ github.sha }} > /tmp/docker-images/api.tar
+          docker save worker:${{ github.sha }} > /tmp/docker-images/worker.tar
+          docker save frontend:${{ github.sha }} > /tmp/docker-images/frontend.tar
+
+      - name: Upload Docker images as artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: docker-images
+          path: /tmp/docker-images/
+
   # ─────────────────────────────────────────────
   # STAGE 4: SECURITY SCAN
   # ─────────────────────────────────────────────
@@ -140,35 +153,17 @@ jobs:
       - name: Checkout code
         uses: actions/checkout@v4
 
-      - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v3
-
-      - name: Build API image for scanning (using cache)
-        uses: docker/build-push-action@v5
+      - name: Download Docker images from artifacts
+        uses: actions/download-artifact@v4
         with:
-          context: ./api
-          load: true
-          tags: "api:${{ github.sha }}"
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
+          name: docker-images
+          path: /tmp/docker-images/
 
-      - name: Build worker image for scanning (using cache)
-        uses: docker/build-push-action@v5
-        with:
-          context: ./worker
-          load: true
-          tags: "worker:${{ github.sha }}"
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
-
-      - name: Build frontend image for scanning (using cache)
-        uses: docker/build-push-action@v5
-        with:
-          context: ./frontend
-          load: true
-          tags: "frontend:${{ github.sha }}"
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
+      - name: Load Docker images
+        run: |
+          docker load < /tmp/docker-images/api.tar
+          docker load < /tmp/docker-images/worker.tar
+          docker load < /tmp/docker-images/frontend.tar
 
       - name: Scan API image with Trivy
         uses: aquasecurity/trivy-action@master
